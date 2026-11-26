@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
+import json
+import math
 import os
 import sys
 import time
@@ -131,6 +134,7 @@ def run_arm(args):
     device = accelerator.current_device_name()
 
     hf_transformers = None
+    input_sha256 = None
     hf_model_type = None
     engine = None
     act_mem_opt = []
@@ -191,6 +195,14 @@ def run_arm(args):
         else:
             model, vocab, hf_transformers, hf_model_type = build_hf_causal_lm(args.model, torch.bfloat16)
 
+        # no_init_weights construction can skip configured embedding tying.
+        requested_tie = bool(getattr(model.config, "tie_word_embeddings", False))
+        if requested_tie:
+            model.tie_weights()
+        tied = model.get_input_embeddings().weight is model.get_output_embeddings().weight
+        if requested_tie and not tied:
+            raise RuntimeError("Configured embedding weight tying was not restored")
+        print("WEIGHT_TYING=" + json.dumps({"requested": requested_tie, "after": tied}), flush=True)
         _enable_non_reentrant_checkpointing(model)
         if args.act_mem_opt:
             if args.tiled_mlp:
@@ -203,6 +215,7 @@ def run_arm(args):
             engine, _, _, _ = deepspeed.initialize(model=model, config=ds_config)
             device = engine.device
             n_params = sum(param_numel(p) for p in engine.module.parameters())
+            torch.manual_seed(1234)
             ids = torch.randint(0, vocab, (args.batch, args.seq), dtype=torch.long, device=device)
             module = engine.module
 
@@ -220,6 +233,7 @@ def run_arm(args):
         else:
             model = model.to(device=device, dtype=torch.bfloat16)
             n_params = sum(param_numel(p) for p in model.parameters())
+            torch.manual_seed(1234)
             ids = torch.randint(0, vocab, (args.batch, args.seq), dtype=torch.long, device=device)
 
             def forward_loss(offload):
@@ -236,6 +250,8 @@ def run_arm(args):
             def optimizer_step():
                 optimizer.step()
 
+        input_sha256 = hashlib.sha256(ids.cpu().numpy().tobytes()).hexdigest()
+        print("INPUT_SHA256=" + input_sha256, flush=True)
         ds_async_engine = None
         if args.act_offload_mode in ("ds_async", "ds_ckpt_only") and not args.no_act_offload:
             import deepspeed.runtime.activation_checkpointing.checkpointing as ds_ckpt
@@ -336,6 +352,21 @@ def run_arm(args):
             except Exception:
                 return None
 
+    def native_registration_snapshot(validate=False):
+        from deepspeed.utils.pin_memory import get_active_native_pinned_memory
+        pins = get_active_native_pinned_memory()
+        live = {base for base, end in pins._ranges.items() if end > base} if pins is not None else set()
+        registered = live.intersection(pins._device_registered) if pins is not None else set()
+        report = {"backend": os.environ.get("DS_PIN_MEMORY_BACKEND"),
+                  "live_nonempty_ranges": len(live), "registered_live_ranges": len(registered),
+                  "missing_registered_ranges": len(live - registered)}
+        if validate and report["backend"] == "native" and (not live or live != registered):
+            raise RuntimeError("Native registration failed; refusing mlock-only result")
+        return report
+
+    first_forward_registration = None
+    final_registration = None
+    observations = []
     last_stats = None
     step_times = []
     step_peaks = []
@@ -359,6 +390,11 @@ def run_arm(args):
         with (offload if offload is not None else contextlib.nullcontext()):
             loss = forward_loss(offload)
             probe.mark("fwd")
+            if step == 0:
+                # Warmup only: inspect live checkpoint buffers while forward's host
+                # allocations still exist; no extra inspection in timed forwards.
+                first_forward_registration = native_registration_snapshot(validate=bool(args.pin))
+                print("NATIVE_FIRST_FORWARD=" + json.dumps(first_forward_registration), flush=True)
             if debug_last_step:
                 accelerator.synchronize()
                 print(f"MEMDEBUG post-forward {_mem_gb()}", flush=True)
@@ -378,8 +414,9 @@ def run_arm(args):
         debug_mem_active[0] = False
         accelerator.synchronize()
         probe.end_step(step, step >= args.warmup)
+        elapsed = time.perf_counter() - t0
         if step >= args.warmup:
-            step_times.append(time.perf_counter() - t0)
+            step_times.append(elapsed)
             step_peaks.append(_peak())
             active_stats = offload.stats if offload is not None else (ds_async_engine.stats
                                                                         if ds_async_engine is not None else None)
@@ -390,6 +427,20 @@ def run_arm(args):
                     "offloaded_bytes": active_stats.offloaded_bytes,
                     "restored_bytes": active_stats.restored_bytes,
                 }
+        # Record diagnostics after the timed interval, before resetting the pool.
+        observed_loss = float(loss.detach().float().item())
+        observed_grad = engine.get_global_grad_norm() if engine is not None else None
+        if observed_grad is not None:
+            observed_grad = float(observed_grad)
+        row = {"step": step, "warmup": step < args.warmup, "step_s": elapsed,
+               "loss": observed_loss, "global_grad_norm": observed_grad}
+        observations.append(row)
+        print("STEP_OBSERVATION=" + json.dumps(row), flush=True)
+        if not math.isfinite(observed_loss):
+            raise RuntimeError("Non-finite checkpoint loss; result invalid")
+        if observed_grad is not None and not math.isfinite(observed_grad):
+            raise RuntimeError("Non-finite checkpoint gradient norm; result invalid")
+        final_registration = native_registration_snapshot(validate=bool(args.pin))
         if offload is not None:
             offload.reset()
         if ds_async_engine is not None:
@@ -406,6 +457,15 @@ def run_arm(args):
     print_arm_result({
         "experiment": "activation_offload",
         "use_pin_memory": bool(args.pin),
+        "pin_backend": os.environ.get("DS_PIN_MEMORY_BACKEND") if args.pin else None,
+        "world_size": int(os.environ.get("WORLD_SIZE", "1")),
+        "warmup": args.warmup,
+        "input_sha256": input_sha256,
+        "first_forward_registration": first_forward_registration,
+        "final_registration": final_registration,
+        "step_times_s": step_times,
+        "step_peaks_gb": step_peaks,
+        "step_observations": observations,
         "use_streams": True,
         "no_act_offload": bool(args.no_act_offload),
         "act_offload_mode": args.act_offload_mode if not args.no_act_offload else None,
