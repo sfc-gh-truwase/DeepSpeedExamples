@@ -604,8 +604,8 @@ def run_arm(args):
 
     # Both arms use the same runtime registration policy. The only experiment
     # variable is whether HostBufferPool invokes pin_memory.
-    os.environ["DS_PIN_MEMORY_BACKEND"] = "native"
-    os.environ["DS_PIN_MEMORY_REGISTER_DEVICE"] = "1"
+    os.environ.setdefault("DS_PIN_MEMORY_BACKEND", "native")
+    os.environ.setdefault("DS_PIN_MEMORY_REGISTER_DEVICE", "1")
     patch_cpp_extension_drop_cxx17()
 
     import torch
@@ -778,6 +778,18 @@ def run_arm(args):
                 optimizer.step()
             accelerator.synchronize()
             elapsed = time.perf_counter() - started
+            # Observe after the timed interval. ZeRO clears param.grad in step(); its
+            # public global norm reports the gradient from the completed update.
+            observed_loss = float(loss.detach().float().item())
+            observed_norm = ds_engine.get_global_grad_norm() if ds_engine is not None else _grad_norm(model)
+            if observed_norm is not None:
+                observed_norm = float(observed_norm)
+            print("STEP_OBSERVATION=" + json.dumps({"step": step, "warmup": step < args.warmup,
+                  "loss": observed_loss, "global_grad_norm": observed_norm, "step_s": elapsed}), flush=True)
+            if not __import__("math").isfinite(observed_loss):
+                raise RuntimeError("non-finite training loss")
+            if observed_norm is not None and not __import__("math").isfinite(observed_norm):
+                raise RuntimeError("non-finite global gradient norm")
             if step == 0:
                 step0_loss = loss.detach().float().item()
                 step0_grad_norm = _grad_norm(model)
@@ -847,8 +859,8 @@ def run_arm(args):
         "experiment": "saved_activation_offload",
         "mode": args.mode,
         "use_pin_memory": use_pin,
-        "pin_backend": "native" if use_pin else None,
-        "pin_registered": use_pin,
+        "pin_backend": os.environ.get("DS_PIN_MEMORY_BACKEND", "torch") if use_pin else None,
+        "pin_registered": None,  # Not independently measured; do not infer registration from a requested flag.
         "is_pinned_verified": engine.host_pool.is_pinned_verified if engine is not None else None,
         "credits_n": args.credits,
         "prefetch_m": args.prefetch,
