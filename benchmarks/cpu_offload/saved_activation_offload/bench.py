@@ -159,6 +159,13 @@ def _build_recipe(args, device):
         except Exception as exc:
             print(f"liger unavailable ({type(exc).__name__}: {exc})", flush=True)
     model, vocab, transformers_version, model_type = build_hf_causal_lm(args.model, torch.bfloat16)
+    requested_tie = bool(getattr(model.config, "tie_word_embeddings", False))
+    if requested_tie:
+        model.tie_weights()
+    tied = model.get_input_embeddings().weight is model.get_output_embeddings().weight
+    if requested_tie and not tied:
+        raise RuntimeError("Configured embedding weight tying was not restored")
+    print("WEIGHT_TYING=" + json.dumps({"requested": requested_tie, "after": tied}), flush=True)
     ds_engine = None
     if use_zero:
         import deepspeed
@@ -173,6 +180,7 @@ def _build_recipe(args, device):
             ds_config["zero_optimization"]["offload_optimizer"] = {"device": "cpu", "pin_memory": bool(args.pin)}
         ds_engine, _, _, _ = deepspeed.initialize(model=model, config=ds_config)
         model.train()
+        torch.manual_seed(1234)
         ids = torch.randint(0, vocab, (args.batch, args.seq), dtype=torch.long, device=ds_engine.device)
 
         def forward_loss():
@@ -180,11 +188,14 @@ def _build_recipe(args, device):
     else:
         model = model.to(device=device, dtype=torch.bfloat16)
         model.train()
+        torch.manual_seed(1234)
         ids = torch.randint(0, vocab, (args.batch, args.seq), dtype=torch.long, device=device)
 
         def forward_loss():
             return model(input_ids=ids, labels=ids).loss
 
+    model._pin_bench_input_sha256 = hashlib.sha256(ids.cpu().numpy().tobytes()).hexdigest()
+    print("INPUT_SHA256=" + model._pin_bench_input_sha256, flush=True)
     return model, forward_loss, transformers_version, model_type, vocab, ds_engine
 
 
@@ -604,8 +615,8 @@ def run_arm(args):
 
     # Both arms use the same runtime registration policy. The only experiment
     # variable is whether HostBufferPool invokes pin_memory.
-    os.environ.setdefault("DS_PIN_MEMORY_BACKEND", "native")
-    os.environ.setdefault("DS_PIN_MEMORY_REGISTER_DEVICE", "1")
+    os.environ["DS_PIN_MEMORY_BACKEND"] = "native"
+    os.environ["DS_PIN_MEMORY_REGISTER_DEVICE"] = "1"
     patch_cpp_extension_drop_cxx17()
 
     import torch
@@ -739,6 +750,21 @@ def run_arm(args):
     # Skipped when --offload-optimizer hands optimizer state to ds_engine's
     # own ZeRO-2 CPU AdamW instead.
     optimizer = None if ds_engine is not None else torch.optim.SGD(model.parameters(), lr=1e-4, momentum=0.0)
+    def native_registration_snapshot(validate=False):
+        from deepspeed.utils.pin_memory import get_active_native_pinned_memory
+        pins = get_active_native_pinned_memory()
+        live = {base for base, end in pins._ranges.items() if end > base} if pins is not None else set()
+        registered = live.intersection(pins._device_registered) if pins is not None else set()
+        report = {"backend": os.environ.get("DS_PIN_MEMORY_BACKEND"),
+                  "live_nonempty_ranges": len(live), "registered_live_ranges": len(registered),
+                  "missing_registered_ranges": len(live - registered)}
+        if validate and (not live or live != registered):
+            raise RuntimeError("Native registration failed; refusing mlock-only result")
+        return report
+
+    first_forward_registration = None
+    final_registration = None
+    observations = []
     step_times = []
     metrics = []
     step0_loss = None
@@ -766,6 +792,10 @@ def run_arm(args):
             started = time.perf_counter()
             with context:
                 loss = forward_loss()
+                if step == 0 and args.warmup > 0 and engine is not None:
+                    # Warmup only: snapshot live host buffers before backward consumes them.
+                    first_forward_registration = native_registration_snapshot(validate=bool(args.pin))
+                    print("NATIVE_FIRST_FORWARD=" + json.dumps(first_forward_registration), flush=True)
                 if ds_engine is not None:
                     ds_engine.backward(loss)
                 else:
@@ -784,20 +814,23 @@ def run_arm(args):
             observed_norm = ds_engine.get_global_grad_norm() if ds_engine is not None else _grad_norm(model)
             if observed_norm is not None:
                 observed_norm = float(observed_norm)
-            print("STEP_OBSERVATION=" + json.dumps({"step": step, "warmup": step < args.warmup,
-                  "loss": observed_loss, "global_grad_norm": observed_norm, "step_s": elapsed}), flush=True)
+            observation = {"step": step, "warmup": step < args.warmup,
+                           "loss": observed_loss, "global_grad_norm": observed_norm, "step_s": elapsed}
+            observations.append(observation)
+            print("STEP_OBSERVATION=" + json.dumps(observation), flush=True)
+            final_registration = native_registration_snapshot(validate=bool(args.pin) and engine is not None)
             if not __import__("math").isfinite(observed_loss):
                 raise RuntimeError("non-finite training loss")
             if observed_norm is not None and not __import__("math").isfinite(observed_norm):
                 raise RuntimeError("non-finite global gradient norm")
             if step == 0:
                 step0_loss = loss.detach().float().item()
-                step0_grad_norm = _grad_norm(model)
+                step0_grad_norm = observed_norm
             if step >= args.warmup:
                 step_times.append(elapsed)
                 if first_loss is None:
                     first_loss = loss.detach().float().item()
-                    first_grad_norm = _grad_norm(model)
+                    first_grad_norm = observed_norm
                 row = {
                     "entry_intervals_ms": entry_timer.intervals_ms() if entry_timer is not None else [],
                     "mlp_spans_ms": [],
@@ -859,8 +892,17 @@ def run_arm(args):
         "experiment": "saved_activation_offload",
         "mode": args.mode,
         "use_pin_memory": use_pin,
-        "pin_backend": os.environ.get("DS_PIN_MEMORY_BACKEND", "torch") if use_pin else None,
-        "pin_registered": None,  # Not independently measured; do not infer registration from a requested flag.
+        "pin_backend": os.environ.get("DS_PIN_MEMORY_BACKEND") if use_pin else None,
+        "pin_registered": (bool(final_registration["registered_live_ranges"] and
+                                not final_registration["missing_registered_ranges"])
+                           if use_pin and final_registration is not None else None),
+        "first_forward_registration": first_forward_registration,
+        "final_registration": final_registration,
+        "input_sha256": getattr(model, "_pin_bench_input_sha256", None),
+        "warmup": args.warmup,
+        "step_times_s": step_times,
+        "step_avg_s": sum(step_times) / len(step_times),
+        "step_observations": observations,
         "is_pinned_verified": engine.host_pool.is_pinned_verified if engine is not None else None,
         "credits_n": args.credits,
         "prefetch_m": args.prefetch,
