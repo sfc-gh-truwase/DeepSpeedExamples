@@ -16,11 +16,13 @@ and the launch policy for each row.
 
 ## Open
 
-- [ ] **Ascend 910B4, bound re-run.** Model-tensor (Qwen3-4B, seq 1024 and 2048), activation checkpoint
-  (Qwen3-4B, seq 8192), saved-activation (Qwen3-4B, seq 2048, now with the H200 flags in `npu/run.sh`:
+- [ ] **Ascend 910B4, bound re-run (historical; the current 910B3 rows are collected).** Model-tensor
+  (Qwen3-4B, seq 1024 and 2048), activation checkpoint (Qwen3-4B, seq 8192), saved-activation
+  (Qwen3-4B, seq 2048; the same flags now live in `npu_bench/saved_activation_offload_npu.sh`:
   `--offload-tensors -1 --credits 1 --prefetch 2`; the unbound 1.14× row used K=3). Current figures are
   unbound. Record `kernel.numa_balancing`, `ulimit -l`, the NUMA node, and the pin backend
-  (activation `npu/run.sh` uses `DS_PIN_MEMORY_BACKEND=torch`).
+  (the old 910B4 activation one-click used `DS_PIN_MEMORY_BACKEND=torch`; the current
+  `npu_bench/activation_offload_npu.sh` defaults to `native`).
 - [ ] **Ascend 910B4, H2D/D2H touched-buffer check.** Re-run native-registered vs pageable at 256 MiB with
   the buffer written and with `--no-touch`, at 4K and 2M. The 6.4 → 23 GB/s page-size claim is unverified.
 - [ ] **Arc Pro B60, model-tensor** (Qwen3-0.6B, or 1.7B if host RAM allows). Not collected.
