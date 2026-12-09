@@ -94,6 +94,8 @@ def parse_args():
                              "--seq itself would OOM a real discovery pass.")
     parser.add_argument("--n-sweep", action="store_true")
     parser.add_argument("--pin", type=int, choices=(0, 1), default=None, help="internal: single subprocess arm")
+    parser.add_argument("--pin-backend", choices=("native", "torch"), default="native",
+                        help="explicit host pin allocator; native remains the default")
     parser.add_argument("--discover-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--smoke", action="store_true", help="run CPU-safe scheduler tests and exit")
     return parser.parse_args()
@@ -615,7 +617,7 @@ def run_arm(args):
 
     # Both arms use the same runtime registration policy. The only experiment
     # variable is whether HostBufferPool invokes pin_memory.
-    os.environ["DS_PIN_MEMORY_BACKEND"] = "native"
+    os.environ["DS_PIN_MEMORY_BACKEND"] = getattr(args, "pin_backend", "native")
     os.environ["DS_PIN_MEMORY_REGISTER_DEVICE"] = "1"
     patch_cpp_extension_drop_cxx17()
 
@@ -751,11 +753,17 @@ def run_arm(args):
     # own ZeRO-2 CPU AdamW instead.
     optimizer = None if ds_engine is not None else torch.optim.SGD(model.parameters(), lr=1e-4, momentum=0.0)
     def native_registration_snapshot(validate=False):
+        backend = os.environ.get("DS_PIN_MEMORY_BACKEND")
+        if backend != "native":
+            # Native's registry cannot establish Torch allocator registration.
+            return {"backend": backend, "native_tracking_applicable": False,
+                    "live_nonempty_ranges": None, "registered_live_ranges": None,
+                    "missing_registered_ranges": None}
         from deepspeed.utils.pin_memory import get_active_native_pinned_memory
         pins = get_active_native_pinned_memory()
         live = {base for base, end in pins._ranges.items() if end > base} if pins is not None else set()
         registered = live.intersection(pins._device_registered) if pins is not None else set()
-        report = {"backend": os.environ.get("DS_PIN_MEMORY_BACKEND"),
+        report = {"backend": backend, "native_tracking_applicable": True,
                   "live_nonempty_ranges": len(live), "registered_live_ranges": len(registered),
                   "missing_registered_ranges": len(live - registered)}
         if validate and (not live or live != registered):
@@ -888,14 +896,16 @@ def run_arm(args):
     have_ratio_inputs = d2h_layer_mean_ms is not None and mlp_span_mean_ms
     r_d2h_over_mlp_span = d2h_layer_mean_ms / mlp_span_mean_ms if have_ratio_inputs else None
     use_pin = bool(args.pin) if args.mode in ("offload", "remat") else False
+    pin_registered = None
+    if use_pin and final_registration is not None and final_registration["backend"] == "native":
+        pin_registered = bool(final_registration["registered_live_ranges"] and
+                              not final_registration["missing_registered_ranges"])
     result = {
         "experiment": "saved_activation_offload",
         "mode": args.mode,
         "use_pin_memory": use_pin,
         "pin_backend": os.environ.get("DS_PIN_MEMORY_BACKEND") if use_pin else None,
-        "pin_registered": (bool(final_registration["registered_live_ranges"] and
-                                not final_registration["missing_registered_ranges"])
-                           if use_pin and final_registration is not None else None),
+        "pin_registered": pin_registered,
         "first_forward_registration": first_forward_registration,
         "final_registration": final_registration,
         "input_sha256": getattr(model, "_pin_bench_input_sha256", None),
@@ -1021,6 +1031,8 @@ def _passthrough(args, manifest_path, credits=None, seq_override=None):
         str(args.credit_timeout_s),
         "--mode",
         args.mode,
+        "--pin-backend",
+        getattr(args, "pin_backend", "native"),
         "--manifest-out",
         manifest_path,
     ]
