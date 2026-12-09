@@ -232,6 +232,16 @@ def build_hf_causal_lm(model_id, torch_dtype):
         except Exception as exc:
             print(f"flash_attention_2 unavailable ({type(exc).__name__}: {exc}); default attn", flush=True)
             model = from_config()
+    # On accelerators without a flash-attn wheel (e.g. XPU), transformers 5.x can hand back a
+    # non-callable lazy stub as the *default* attention: from_config() succeeds, and the failure
+    # only surfaces in the forward pass. Let the caller pin a working implementation.
+    attn_impl = os.environ.get("PIN_BENCH_ATTN_IMPL")
+    if attn_impl:
+        model.config._attn_implementation = attn_impl
+        for layer in model.modules():
+            if getattr(layer, "config", None) is not None and hasattr(layer.config, "_attn_implementation"):
+                layer.config._attn_implementation = attn_impl
+        print(f"attn_implementation forced to {attn_impl}", flush=True)
 
     # no_init_weights leaves parameters as uninitialized memory, so the forward
     # pass reads whatever bytes the allocator returned; some runs then produce

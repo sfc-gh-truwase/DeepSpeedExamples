@@ -55,13 +55,15 @@ benchmark built on the same hooks.
 - **Torch** (default) uses PyTorch's pinned allocator. It rounds each request up to a power of two
   and keeps freed blocks locked in its cache, so a 5 GiB request locks 8 GiB.
 - **Native** (`DS_PIN_MEMORY_BACKEND=native`) locks exactly the requested size, then registers it with
-  the device where a hook exists (CUDA, Ascend, SUPA; not yet XPU). `unpin_memory()` releases it at
-  once. `DS_PIN_MEMORY_REGISTER_DEVICE=0` leaves memory locked but unregistered, which copies at
+  the device where a hook exists (CUDA, Ascend, SUPA; XPU through Level Zero, verified on DeepSpeed
+  `a561793a`). `unpin_memory()` releases it at once. `DS_PIN_MEMORY_REGISTER_DEVICE=0` leaves memory locked but unregistered, which copies at
   pageable speed. The caller must make sure pending copies finish before unpinning. Native also
   works on CPU-only hosts.
 
-Once registered, the two backends copy at the same rate on CUDA. Choose native for host footprint
-when locked memory is tight; on XPU use Torch, because native would be locked but unregistered.
+Once registered, the two backends copy at the same rate on CUDA and on the Intel Arc Pro B60 (27.3
+and 28.5 GB/s for both). Choose native for host footprint when locked memory is tight. On XPU, native
+registers through Level Zero on DeepSpeed `a561793a`; with a DeepSpeed that leaves it locked but
+unregistered, use Torch.
 Code that manages its own host buffers can call `get_accelerator().pin_memory()`, `pin_empty()`,
 `pin_empty_like()`, `unpin_memory()`, and `is_pinned()`, which route to the active backend.
 
@@ -117,15 +119,15 @@ bf16: Qwen3 (dense) and Qwen3.5 (linear-attention and full-attention layers inte
 
 | | NVIDIA H200 | Ascend 910B4 | Intel Arc Pro B60 |
 |--|-------------|--------------|-------------------|
-| Devices | 1 GPU of 8; all 8 for multi-device | 1 NPU (multi-device pending) | pending |
+| Devices | 1 GPU of 8; all 8 for multi-device | 1 NPU (multi-device pending) | 1 of 2 cards (multi-device pending) |
 | Device memory | 141 GB HBM3e | 29.5 GiB usable (32 GiB physical) | 24 GB |
-| Host CPU | 2× Xeon 8488C, 192 CPUs, 2 NUMA nodes | Kunpeng-920, 42-core container quota | pending |
+| Host CPU | 2× Xeon 8488C, 192 CPUs, 2 NUMA nodes | Kunpeng-920, 42-core container quota | 2× Xeon Platinum 8592+, 256 CPUs, 4 NUMA nodes |
 | Host–device link | PCIe Gen5 | PCIe | PCIe |
-| Software | PyTorch 2.14.0+cu130, Transformers 5.16.0.dev0, flash-attn 2.8.3, Liger kernel 0.8.4 | PyTorch with `torch_npu` | PyTorch `xpu` (2.8+) |
-| DeepSpeed | upstream `581ac41` | pending | pending |
-| `ulimit -l` | unlimited | pending | pending |
-| `kernel.numa_balancing` | 1 | pending | pending |
-| Models | Qwen3-8B, Qwen3.5-9B; Qwen3-32B, Qwen3.5-27B for multi-device optimizer offload | Qwen3-4B, Qwen3.5-4B | pending |
+| Software | PyTorch 2.14.0+cu130, Transformers 5.16.0.dev0, flash-attn 2.8.3, Liger kernel 0.8.4 | PyTorch with `torch_npu` | PyTorch 2.15.0+xpu, Transformers 5.22.1, Liger kernel 0.8.5, flash-linear-attention 0.6.0; no flash-attn, SDPA (`PIN_BENCH_ATTN_IMPL=sdpa`) |
+| DeepSpeed | upstream `581ac41` | pending | master `a561793a` |
+| `ulimit -l` | unlimited | pending | unlimited |
+| `kernel.numa_balancing` | 1 | pending | 1 |
+| Models | Qwen3-8B, Qwen3.5-9B; Qwen3-32B, Qwen3.5-27B for multi-device optimizer offload | Qwen3-4B, Qwen3.5-4B | Qwen3-1.7B, Qwen3.5-2B |
 
 Host RAM, not device memory, is often the limit for model-tensor offload. On the H200, Qwen3-8B with
 `zero.Init` kept 137 GB of offloaded state in host memory. Without `zero.Init`, plan on about 27 bytes
@@ -133,9 +135,8 @@ of host memory per parameter.
 
 ## Method
 
-The pinned arm uses DeepSpeed's native backend with device registration on CUDA and Ascend (except
-the Ascend activation checkpoint rows, which use PyTorch's NPU pinned allocator); XPU uses PyTorch's
-pinned allocator. The pageable arm sets `pin_memory` to `false`. Each arm runs in a fresh process,
+The pinned arm uses DeepSpeed's native backend with device registration on CUDA, Ascend (except
+the Ascend activation checkpoint rows, which use PyTorch's NPU pinned allocator), and XPU. The pageable arm sets `pin_memory` to `false`. Each arm runs in a fresh process,
 for at least 10 steps.
 
 - **Write host buffers before timing.** A never-written buffer maps to the kernel's shared zero page,
@@ -149,6 +150,11 @@ for at least 10 steps.
   locked but unregistered memory, the 4 KiB versus 2 MiB page comparison, and the tie between the
   Torch and native backends.
 - **Compare within one machine, one page size, and one placement.**
+
+On the B60, running out of device memory usually surfaces as a Level Zero error
+(`UR_RESULT_ERROR_OUT_OF_RESOURCES`) and a hung process rather than a Python `OutOfMemoryError`, so run
+each arm under a timeout. Native-registered pinning failed this way on Qwen3.5-2B saved-activation
+offload at 16K (Torch pin passed), so the B60 saved-activation rows use 8K, where both backends pass.
 
 ## NUMA balancing
 
@@ -212,8 +218,33 @@ $BIND python saved_activation_offload/bench.py --model Qwen/Qwen3-8B --offload-o
   --offload-tensors -1 --credits 1 --prefetch 2 --batch 1 --seq 65536 --steps 10 --warmup 1 \
   --discover-calib-seqs 4096 8192
 
-# Copy bandwidth (add --skip-native-register on XPU)
+# Copy bandwidth (add --skip-native-register where register_host_memory is missing)
 $BIND python h2d_d2h/bench.py
+
+# --- Intel Arc Pro B60 (single device) ---
+# Card 0 sits on NUMA node 0. DeepSpeed master a561793a on PYTHONPATH, unlimited memlock
+# (sudo prlimit --pid $$ --memlock=unlimited; ulimit -l unlimited), SDPA attention.
+export DS_ACCELERATOR=xpu ZE_AFFINITY_MASK=0 ONEAPI_DEVICE_SELECTOR=level_zero:0 HF_HOME=/tmp/hf \
+       PIN_BENCH_ATTN_IMPL=sdpa DS_PIN_MEMORY_BACKEND=native
+DS="deepspeed --num_gpus=1 --bind_cores_to_rank --bind_core_list=0-15 --no_local_rank"
+
+# Model-tensor offload at 512 tokens (Qwen3.5: --model Qwen/Qwen3.5-2B); --pin 1 for the pinned arm
+$DS model_tensor_offload/bench.py --model Qwen/Qwen3-1.7B --zero-stage 3 --batch 1 --seq 512 \
+  --steps 10 --warmup 1 --pin 0 --register 1 --no-act-mem-opt --no-tiled-mlp --no-gradient-checkpointing
+
+# Activation checkpoint offload at 32K (Qwen3.5: --model Qwen/Qwen3.5-2B --layers 24); --pin 1 for pinned
+$DS activation_offload/bench.py --model Qwen/Qwen3-1.7B --hidden 2048 --layers 28 --batch 1 --seq 32768 \
+  --steps 10 --warmup 1 --pin 0 --offload-optimizer --zero-stage 2 --act-mem-opt --tiled-mlp --act-offload-mode ds_async
+
+# Saved-activation offload at 8K: prepare the manifest once per model, then one arm per command (--pin 1 pinned)
+python saved_activation_offload/bench.py --model Qwen/Qwen3-1.7B --offload-optimizer --act-mem-opt --offload-tensors -1 \
+  --credits 1 --prefetch 1 --batch 1 --seq 8192 --steps 10 --warmup 1 --discover-calib-seqs 512 1024 \
+  --prepare-seqs 8192 --manifest-out man-{seq}.json
+$DS saved_activation_offload/bench.py --model Qwen/Qwen3-1.7B --offload-optimizer --act-mem-opt --offload-tensors -1 \
+  --credits 1 --prefetch 1 --batch 1 --seq 8192 --steps 10 --warmup 1 --mode offload --pin 0 --manifest-out man-8192.json
+
+# Copy bandwidth: all four arms at 256 MiB; run three jobs and take the median per arm
+$DS h2d_d2h/bench.py
 
 # --- Multiple accelerators (8×H200 shown) ---
 
@@ -253,6 +284,8 @@ multi-device commands with `--numa_bind` set to `none` (unbound, the default), `
 (`deepspeed --bind_cores_to_rank`), and set `OMP_NUM_THREADS` explicitly except under `ds_bind_cores`.
 For saved-activation offload and copies, change the launcher around the same command: `torchrun
 --standalone --nproc_per_node=8` for unbound, add `--numa-binding=node` for torchrun's binding.
+On XPU, `--numa-binding=node` is not available (torch's NUMA module has no XPU support); bind each
+rank with `numactl` instead.
 
 For Qwen3.5, substitute `--model Qwen/Qwen3.5-9B` (or `--model_name`); it needs a Transformers release
 that registers `qwen3_5`, plus the `flash-linear-attention` and `causal-conv1d` packages, without which

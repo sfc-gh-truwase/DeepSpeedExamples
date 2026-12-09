@@ -166,7 +166,14 @@ def run_arm(args):
     patch_cpp_extension_drop_cxx17()
 
     import torch
+    import torch._dynamo  # Resolve lazy compiler imports before zero.Init constructor wrapping.
     import deepspeed
+    from deepspeed.accelerator import get_accelerator
+    accelerator = get_accelerator()
+    print("EXPERIMENT_DEVICE=" + accelerator.device_name(), flush=True)
+    print("EXPERIMENT_BACKEND=" + os.environ["DS_PIN_MEMORY_BACKEND"], flush=True)
+    if hasattr(os, "sched_getaffinity"):
+        print("EXPERIMENT_AFFINITY=" + str(sorted(os.sched_getaffinity(0))), flush=True)
 
     ds_config = {
         "train_micro_batch_size_per_gpu": args.batch,
@@ -224,14 +231,68 @@ def run_arm(args):
         def forward_loss(engine, ids):
             return engine(ids)
 
+    if args.model:
+        requested_tie = bool(getattr(model.config, "tie_word_embeddings", False))
+        was_tied = model.get_input_embeddings().weight is model.get_output_embeddings().weight
+        if requested_tie:
+            model.tie_weights()
+        now_tied = model.get_input_embeddings().weight is model.get_output_embeddings().weight
+        if requested_tie and not now_tied:
+            raise RuntimeError("Configured embedding weight tying was not restored")
+        print("WEIGHT_TYING=" + json.dumps({"requested": requested_tie,
+              "before": was_tied, "after": now_tied}), flush=True)
+
+    # Initialize gathered full parameters on rank 0, then let ZeRO repartition.
+    # This avoids writing empty placeholders or assuming a single full CPU shard.
+    if args.model and args.zero_stage == 3:
+        generator = torch.Generator(device="cpu").manual_seed(0)
+        for parameter in model.parameters():
+            with deepspeed.zero.GatheredParameters(parameter, modifier_rank=0):
+                if deepspeed.comm.get_rank() == 0:
+                    with torch.no_grad():
+                        if parameter.dim() >= 2:
+                            full_cpu = torch.empty(tuple(parameter.shape), dtype=parameter.dtype, device="cpu")
+                            full_cpu.normal_(0.0, 0.02, generator=generator)
+                            parameter.copy_(full_cpu)
+                            del full_cpu
+                        else:
+                            parameter.fill_(1.0)
+        first = next(model.parameters()).ds_tensor
+        print("SHARD_INIT=" + json.dumps({"seed": 0, "first_numel": first.numel(),
+              "sample_finite": bool(torch.isfinite(first[:1024]).all()),
+              "sample_std": float(first[:1024].float().std())}), flush=True)
+
     n_params = sum(param_numel(p) for p in model.parameters())
 
     engine, _, _, _ = deepspeed.initialize(model=model, config=ds_config)
     dev = engine.device
     dev_api = getattr(torch, dev.type)
+    torch.manual_seed(1234)
     ids = torch.randint(0, vocab, (args.batch, args.seq), dtype=torch.long, device=dev)
+    def native_registration_report():
+        from deepspeed.utils.pin_memory import get_active_native_pinned_memory
+        pins = get_active_native_pinned_memory()
+        live = {base for base, end in pins._ranges.items() if end > base} if pins is not None else set()
+        registered = live.intersection(pins._device_registered) if pins is not None else set()
+        report = {"live_nonempty_ranges": len(live), "registered_live_ranges": len(registered),
+                  "missing_registered_ranges": len(live - registered)}
+        cpu_shards = [p.ds_tensor for p in engine.module.parameters()
+                      if hasattr(p, "ds_tensor") and p.ds_tensor.device.type == "cpu" and p.ds_tensor.numel()]
+        report["cpu_param_shards"] = len(cpu_shards)
+        report["pinned_cpu_param_shards"] = sum(bool(accelerator.is_pinned(t)) for t in cpu_shards)
+        if args.pin and args.register:
+            if not live or live != registered:
+                raise RuntimeError("Native registration missing; refusing mlock-only timing")
+            if report["pinned_cpu_param_shards"] != report["cpu_param_shards"]:
+                raise RuntimeError("Parameter offload buffers were not all pinned")
+        return report
+    registration_before = native_registration_report()
+    print("NATIVE_REGISTRATION_BEFORE=" + json.dumps(registration_before), flush=True)
+    input_sha256 = __import__("hashlib").sha256(ids.cpu().numpy().tobytes()).hexdigest()
+    print("INPUT_SHA256=" + input_sha256, flush=True)
 
     step_times = []
+    observations = []
     probe = StepProbe(f"pin{int(bool(args.pin))}")
     for step in range(args.warmup + args.steps):
         dev_api.synchronize()
@@ -245,8 +306,22 @@ def run_arm(args):
         probe.mark("opt")
         dev_api.synchronize()
         probe.end_step(step, step >= args.warmup)
+        elapsed = time.perf_counter() - t0
         if step >= args.warmup:
-            step_times.append(time.perf_counter() - t0)
+            step_times.append(elapsed)
+        # Outside the timed interval: no metric synchronization charged to a single arm.
+        observed_loss = float(loss.detach().float().item())
+        observed_grad = engine.get_global_grad_norm()
+        if observed_grad is not None:
+            observed_grad = float(observed_grad)
+        row = {"step": step, "warmup": step < args.warmup, "loss": observed_loss,
+               "global_grad_norm": observed_grad, "step_s": elapsed}
+        observations.append(row)
+        print("STEP_OBSERVATION=" + json.dumps(row), flush=True)
+        if not __import__("math").isfinite(observed_loss):
+            raise RuntimeError("non-finite loss; timing result invalid")
+        if observed_grad is not None and not __import__("math").isfinite(observed_grad):
+            raise RuntimeError("non-finite gradient norm; timing result invalid")
 
     def _mem(fn):
         try:
@@ -255,11 +330,23 @@ def run_arm(args):
             return None
 
     offload = _measure_offload_gb(engine)
+    registration_after = native_registration_report()
+    print("NATIVE_REGISTRATION_AFTER=" + json.dumps(registration_after), flush=True)
     print_arm_result({
         "experiment": "model_tensor_offload",
         "zero_stage": args.zero_stage,
         "pin_memory": bool(args.pin),
-        "register": bool(args.register) if args.pin else None,
+        "register": bool(registration_after["registered_live_ranges"] and
+                         not registration_after["missing_registered_ranges"]) if args.pin else None,
+        "registration_before": registration_before,
+        "registration_after": registration_after,
+        "pin_backend": os.environ.get("DS_PIN_MEMORY_BACKEND") if args.pin else None,
+        "world_size": int(os.environ.get("WORLD_SIZE", "1")),
+        "warmup": args.warmup,
+        "input_sha256": input_sha256,
+        "step_times_s": step_times,
+        "step_median_s": __import__("statistics").median(step_times),
+        "step_observations": observations,
         "act_mem_opt": act_mem_opt,
         "gradient_checkpointing": bool(args.gradient_checkpointing),
         "device": dev.type,
