@@ -39,6 +39,8 @@ def parse_args():
     parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--zero-stage", type=int, choices=(1, 2, 3), default=3)
+    parser.add_argument("--no-offload", action="store_true",
+                        help="control: ZeRO stage 0 with no CPU offload (full model/state on device)")
     parser.add_argument("--pin", type=int, default=None, help="internal: offload pin_memory 0/1")
     parser.add_argument("--register", type=int, default=None, help="internal: DS_PIN_MEMORY_REGISTER_DEVICE")
     parser.add_argument("--ablate-register", action="store_true")
@@ -151,7 +153,9 @@ def _measure_offload_gb(engine):
     }
 
 
-def _zero_config(stage, pin):
+def _zero_config(stage, pin, no_offload=False):
+    if no_offload:
+        return {"stage": 0}
     offload_optimizer = {"device": "cpu", "pin_memory": bool(pin)}
     cfg = {"stage": stage, "offload_optimizer": offload_optimizer}
     if stage == 3:
@@ -180,7 +184,7 @@ def run_arm(args):
                 "lr": 1e-4
             }
         },
-        "zero_optimization": _zero_config(args.zero_stage, args.pin),
+        "zero_optimization": _zero_config(args.zero_stage, args.pin, args.no_offload),
     }
 
     hf_transformers = None
@@ -195,7 +199,7 @@ def run_arm(args):
                 print(f"liger unavailable ({type(exc).__name__}: {exc})", flush=True)
 
         # Partition at construct time so H200-scale Qwen3/Qwen3.5 fit host RAM.
-        if args.zero_stage == 3:
+        if args.zero_stage == 3 and not args.no_offload:
             with deepspeed.zero.Init(config_dict_or_path=ds_config,
                                      dtype=torch.bfloat16,
                                      remote_device="cpu",
@@ -298,6 +302,8 @@ def _passthrough(args):
     extra.append("--act-mem-opt" if args.act_mem_opt else "--no-act-mem-opt")
     extra.append("--tiled-mlp" if args.tiled_mlp else "--no-tiled-mlp")
     extra.append("--gradient-checkpointing" if args.gradient_checkpointing else "--no-gradient-checkpointing")
+    if args.no_offload:
+        extra.append("--no-offload")
     if args.model:
         extra.extend(["--model", args.model])
     return extra

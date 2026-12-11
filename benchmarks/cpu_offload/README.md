@@ -115,28 +115,49 @@ the page-size guidance in the measurements below.
 All end-to-end runs use Hugging Face models built from their configs with random weights, batch 1,
 bf16: Qwen3 (dense) and Qwen3.5 (linear-attention and full-attention layers interleaved).
 
-| | NVIDIA H200 | Ascend 910B4 | Intel Arc Pro B60 |
+| | NVIDIA H200 | Ascend 910B3 | Intel Arc Pro B60 |
 |--|-------------|--------------|-------------------|
-| Devices | 1 GPU of 8; all 8 for multi-device | 1 NPU (multi-device pending) | pending |
-| Device memory | 141 GB HBM3e | 29.5 GiB usable (32 GiB physical) | 24 GB |
-| Host CPU | 2× Xeon 8488C, 192 CPUs, 2 NUMA nodes | Kunpeng-920, 42-core container quota | pending |
+| Devices | 1 GPU of 8; all 8 for multi-device | 1 NPU of 16; all 8 for multi-device | pending |
+| Device memory | 141 GB HBM3e | 64 GB HBM per card | 24 GB |
+| Host CPU | 2× Xeon 8488C, 192 CPUs, 2 NUMA nodes | Kunpeng-920, 320 CPUs, 8 NUMA nodes | pending |
 | Host–device link | PCIe Gen5 | PCIe | PCIe |
-| Software | PyTorch 2.14.0+cu130, Transformers 5.16.0.dev0, flash-attn 2.8.3, Liger kernel 0.8.4 | PyTorch with `torch_npu` | PyTorch `xpu` (2.8+) |
-| DeepSpeed | upstream `581ac41` | pending | pending |
-| `ulimit -l` | unlimited | pending | pending |
-| `kernel.numa_balancing` | 1 | pending | pending |
+| Software | PyTorch 2.14.0+cu130, Transformers 5.16.0.dev0, flash-attn 2.8.3, Liger kernel 0.8.4 | PyTorch 2.10.0+cpu, torch_npu 2.10.0.post7, Transformers 5.19.0, CANN 9.1.0, driver 26.1.1 | PyTorch `xpu` (2.8+) |
+| DeepSpeed | upstream `581ac41` | 0.19.9+68faa67c | pending |
+| `ulimit -l` | unlimited | unlimited | pending |
+| `kernel.numa_balancing` | 1 | 1 | pending |
 | Models | Qwen3-8B, Qwen3.5-9B; Qwen3-32B, Qwen3.5-27B for multi-device optimizer offload | Qwen3-4B, Qwen3.5-4B | pending |
 
 Host RAM, not device memory, is often the limit for model-tensor offload. On the H200, Qwen3-8B with
 `zero.Init` kept 137 GB of offloaded state in host memory. Without `zero.Init`, plan on about 27 bytes
 of host memory per parameter.
 
+### Ascend NPU benchmark scripts
+
+The `npu_bench/` wrappers run the Ascend 910B3 rows from `benchmarks/cpu_offload`; they share
+`_blog_env_npu.sh` for paths and environment variables and accept `FAMILY=qwen3|qwen3.5` (except
+the copy helper). See
+[`npu_bench/BLOG_TABLES_NPU.md`](npu_bench/BLOG_TABLES_NPU.md) for the exact published values and
+per-arm commands.
+
+| Experiment | Single device | Multi-device (8 cards) |
+|---|---|---|
+| Model-tensor offload | `FAMILY=qwen3 npu_bench/model_tensor_offload_npu.sh` | — |
+| Optimizer offload | — | `FAMILY=qwen3 ARM=all npu_bench/optimizer_offload_npu.sh` |
+| Activation checkpoint offload | `FAMILY=qwen3 PIN=1 npu_bench/activation_offload_npu.sh` (`PIN=0` pageable) | `FAMILY=qwen3 MULTI=1 ARM=all npu_bench/activation_offload_npu.sh` |
+| Saved-activation offload | `FAMILY=qwen3 PIN=1 npu_bench/saved_activation_offload_npu.sh` | `FAMILY=qwen3 MULTI=1 ARM=pin npu_bench/saved_activation_offload_npu.sh` |
+| Host-device copy | `SCOPE=single npu_bench/h2d_d2h_npu.sh` | `SCOPE=all npu_bench/h2d_d2h_npu.sh` |
+
+`ARM` selects the launch for the multi-device rows; the per-workload READMEs and
+`BLOG_TABLES_NPU.md` list the exact arms (`untuned`, `numa`, `pin`, `pin_unbound`, plus `threads`
+and `all` where they apply). The copy helper adds `MODE=4k|2m|64k` for the page-size arms.
+Override `ASCEND_PY`, `ASCEND_DS`, `ASCEND_PREFIX`, `MODEL_DIR`, `RESULTS_DIR`, `SINGLE_CHIP`,
+`SINGLE_NODE`, `SINGLE_CORES`, or `MULTI_VISIBLE` when needed.
+
 ## Method
 
-The pinned arm uses DeepSpeed's native backend with device registration on CUDA and Ascend (except
-the Ascend activation checkpoint rows, which use PyTorch's NPU pinned allocator); XPU uses PyTorch's
-pinned allocator. The pageable arm sets `pin_memory` to `false`. Each arm runs in a fresh process,
-for at least 10 steps.
+The pinned arm uses DeepSpeed's native backend with device registration on CUDA and Ascend; XPU uses
+PyTorch's pinned allocator. The pageable arm sets `pin_memory` to `false`. Each arm runs in a fresh
+process, for at least 10 steps.
 
 - **Write host buffers before timing.** A never-written buffer maps to the kernel's shared zero page,
   which inflates pageable bandwidth (20.8 GB/s instead of 10.1 GB/s host to device on the H200).
@@ -258,8 +279,9 @@ For Qwen3.5, substitute `--model Qwen/Qwen3.5-9B` (or `--model_name`); it needs 
 that registers `qwen3_5`, plus the `flash-linear-attention` and `causal-conv1d` packages, without which
 the linear-attention layers silently fall back to a much slower path. The `cuda/run.sh` launchers for
 the activation checkpoint and saved-activation workloads apply the binding (`MODEL=` and `SEQ=`
-override the model and length), and the `npu/run.sh` launchers run the Ascend rows (set
-`NUMA_NODE=<n>`). Remaining rows are tracked in [`PUBLISH_TRACKER.md`](PUBLISH_TRACKER.md).
+override the model and length), and the `npu_bench/*_npu.sh` wrappers run the Ascend 910B3 rows
+(see [`npu_bench/BLOG_TABLES_NPU.md`](npu_bench/BLOG_TABLES_NPU.md) for the exact commands).
+Remaining rows are tracked in [`PUBLISH_TRACKER.md`](PUBLISH_TRACKER.md).
 
 `--act-mem-opt` enables Liger fused linear cross-entropy and TiledMLP (Liger kernel 0.8.4 or later for
 Qwen3.5). Pass `--prefetch 2`, `--credits 1`, and `--offload-tensors -1` explicitly: the benchmark's
