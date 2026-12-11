@@ -85,6 +85,12 @@ hosts = {
     "native-reg": host_tensor(advice),
 }
 acc.register_host_memory(hosts["native-reg"].data_ptr(), nbytes)
+# The published native pin is aclrtMallocHost + ACL_HOST_REG_MAPPED, which is
+# what accelerator.pin_memory() selects with the native backend.  "native-reg"
+# above is only a PINNED registration of a pageable buffer, so keep both.
+os.environ.setdefault("DS_PIN_MEMORY_BACKEND", "native")
+os.environ.setdefault("DS_PIN_MEMORY_REGISTER_DEVICE", "1")
+hosts["native-pin"] = acc.pin_memory(host_tensor(advice), make_copy=False)
 hosts["torch-pin"] = acc._torch_pin_memory(host_tensor(advice))
 for name, host in hosts.items():
     kpage, mpage, huge = page_stats(host)

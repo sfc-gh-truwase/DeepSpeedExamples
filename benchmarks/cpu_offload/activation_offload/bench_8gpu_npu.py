@@ -1607,7 +1607,13 @@ if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then dev=$(echo "$CUDA_VISIBLE_DEVICES" |
 bdf=$(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader -i "$dev" | tr 'A-F' 'a-f')
 node=$(cat "/sys/bus/pci/devices/${bdf: -12}/numa_node" 2>/dev/null || echo -1)
 if ! [ "$node" -ge 0 ] 2>/dev/null; then
-  if [ "${DS_NPU_RANK_NUMA:-0}" = "1" ]; then
+  if [ -n "${DS_NPU_RANK_NUMA_MAP:-}" ]; then
+    # Explicit rank->node map, e.g. 2,5,0,1,0,4,4,0 for local ranks 0..7.
+    node=$(echo "$DS_NPU_RANK_NUMA_MAP" | cut -d, -f$((LOCAL_RANK + 1)))
+    case "$node" in
+      ''|*[!0-9]*) echo "[numa] bad DS_NPU_RANK_NUMA_MAP=$DS_NPU_RANK_NUMA_MAP for local_rank=$LOCAL_RANK" >&2; exit 3 ;;
+    esac
+  elif [ "${DS_NPU_RANK_NUMA:-0}" = "1" ]; then
     # Ascend exposes no device NUMA node; spread ranks one per host node so a
     # single 258 GB node is not asked to hold eight offload pools.
     node="$LOCAL_RANK"
@@ -1712,9 +1718,15 @@ def run_driver(args):
                 if args.numa_bind == "ds_bind_cores":
                     if nnodes > 1:
                         raise ValueError("--numa_bind ds_bind_cores supports a single node only")
+                    # --num_gpus makes the DeepSpeed launcher ignore
+                    # ASCEND_RT_VISIBLE_DEVICES and use devices 0..nproc-1.
+                    # Pass the visible list through --include instead so the
+                    # launcher keeps using the cards this run selected.
+                    visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip()
+                    device_arg = f"--include=localhost:{visible}" if visible else f"--num_gpus={nproc}"
                     cmd = [
-                        sys.executable, "-m", "deepspeed.launcher.runner", f"--num_gpus={nproc}",
-                        f"--master-port={port}", "--bind_cores_to_rank", "--no_local_rank"
+                        sys.executable, "-m", "deepspeed.launcher.runner", device_arg,
+                        f"--master_port={port}", "--bind_cores_to_rank", "--no_local_rank"
                     ] + child
             else:
                 cmd = [sys.executable] + child

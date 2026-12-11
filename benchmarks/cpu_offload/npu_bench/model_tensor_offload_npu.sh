@@ -27,7 +27,9 @@ if libc.prctl(41, 1, 0, 0, 0) != 0:
     raise OSError(ctypes.get_errno(), "prctl(PR_SET_THP_DISABLE) failed")
 os.execv(sys.executable, [sys.executable] + sys.argv[1:])
 '
+EXTRA=""
+if [ "${NO_OFFLOAD:-0}" = "1" ]; then EXTRA="--no-offload"; fi
 exec "$ASCEND_DS" --include "localhost:${SINGLE_CHIP}" --bind_cores_to_rank \
     --bind_core_list="$SINGLE_CORES" --no_local_rank --no_python \
     "$ASCEND_PY" -c "$THP_DISABLE_CODE" model_tensor_offload/bench.py --model "$MODEL" --batch 1 --seq "$SEQ" \
-    --steps "$STEPS" --warmup "$WARMUP"
+    --steps "$STEPS" --warmup "$WARMUP" $EXTRA

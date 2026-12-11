@@ -844,12 +844,16 @@ def run_arm(args):
     have_ratio_inputs = d2h_layer_mean_ms is not None and mlp_span_mean_ms
     r_d2h_over_mlp_span = d2h_layer_mean_ms / mlp_span_mean_ms if have_ratio_inputs else None
     use_pin = bool(args.pin) if args.mode in ("offload", "remat") else False
+    pin_backend = os.environ.get("DS_PIN_MEMORY_BACKEND", "native").strip().lower() if use_pin else None
+    register_env = os.environ.get("DS_PIN_MEMORY_REGISTER_DEVICE", "1").strip().lower()
+    pin_registered = (use_pin and pin_backend in ("native", "aclrt")
+                      and (pin_backend == "aclrt" or register_env not in ("0", "false", "no", "off")))
     result = {
         "experiment": "saved_activation_offload",
         "mode": args.mode,
         "use_pin_memory": use_pin,
-        "pin_backend": "native" if use_pin else None,
-        "pin_registered": use_pin,
+        "pin_backend": pin_backend,
+        "pin_registered": pin_registered,
         "is_pinned_verified": engine.host_pool.is_pinned_verified if engine is not None else None,
         "credits_n": args.credits,
         "prefetch_m": args.prefetch,
