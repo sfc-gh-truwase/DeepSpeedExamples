@@ -603,8 +603,9 @@ def run_arm(args):
         raise ValueError("--skip-last-layers must be in [1, layers)")
 
     # Both arms use the same runtime registration policy. The only experiment
-    # variable is whether HostBufferPool invokes pin_memory.
-    os.environ["DS_PIN_MEMORY_BACKEND"] = "native"
+    # variable is whether HostBufferPool invokes pin_memory. Let the caller
+    # select the backend for backend A/Bs; native stays the default.
+    os.environ.setdefault("DS_PIN_MEMORY_BACKEND", "native")
     os.environ["DS_PIN_MEMORY_REGISTER_DEVICE"] = "1"
     patch_cpp_extension_drop_cxx17()
 

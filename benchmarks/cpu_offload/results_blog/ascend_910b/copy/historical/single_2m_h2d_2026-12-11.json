@@ -1,0 +1,33 @@
+{
+  "source": "controlled 2 MiB H2D check, 2026-12-11, Phy-ID 15, node-0 binding; 2 MiB pageable is a page-size sensitivity, not a same-page pin speedup",
+  "runs": [
+    {
+      "page_mode": "2m",
+      "arm": "pageable",
+      "rep": "1",
+      "size_mib": 256,
+      "iters": 800,
+      "event_h2d_gbps": 59.7,
+      "wall_h2d_gbps": 59.7,
+      "verify_ok": true,
+      "thp_fraction": 1.0078,
+      "device": "npu:0",
+      "visible": "15"
+    },
+    {
+      "page_mode": "2m",
+      "arm": "native-pin",
+      "rep": "1",
+      "size_mib": 256,
+      "iters": 4000,
+      "event_h2d_gbps": 116.68,
+      "wall_h2d_gbps": 116.44,
+      "verify_ok": true,
+      "thp_fraction": 0.0,
+      "device": "npu:0",
+      "visible": "15"
+    }
+  ],
+  "buffer_mode": "constant",
+  "seed": null
+}

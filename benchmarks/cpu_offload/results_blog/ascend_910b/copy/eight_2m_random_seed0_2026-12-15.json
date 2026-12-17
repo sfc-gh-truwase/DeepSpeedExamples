@@ -1,0 +1,90 @@
+{
+  "source": "controlled copy_wall_npu.py all_eight_dies 2m runs, 2026-12-15, 256 MiB, 3 fresh-process reps, random host buffers (h.normal_) with SEED=0; pageable 800 iters, native-pin 4000 iters; event+wall timing; actual pinned/registered buffers initialized after allocation and verified in H2D and D2H; GB/s = bytes * iters / seconds / 1e9",
+  "buffer_mode": "random",
+  "seed": 0,
+  "page_mode": "2m",
+  "scope": "all_eight_dies",
+  "size_mib": 256,
+  "warmup": 20,
+  "repeats": 3,
+  "arms": {
+    "native-pin": {
+      "iters": 4000,
+      "h2d": {
+        "per_rep_rank_medians_wall_gbps": [
+          59.23,
+          59.73,
+          59.72
+        ],
+        "per_rep_rank_medians_event_gbps": [
+          59.25,
+          59.92,
+          59.83
+        ],
+        "wall_gbps_median": 59.72,
+        "event_gbps_median": 59.83
+      },
+      "d2h": {
+        "per_rep_rank_medians_wall_gbps": [
+          39.16,
+          39.4,
+          39.39
+        ],
+        "per_rep_rank_medians_event_gbps": [
+          39.16,
+          39.4,
+          39.39
+        ],
+        "wall_gbps_median": 39.39,
+        "event_gbps_median": 39.39
+      },
+      "init_ok": true,
+      "h2d_verify_ok": true,
+      "d2h_verify_ok": true,
+      "thp_fractions": [
+        0.0
+      ]
+    },
+    "pageable": {
+      "iters": 800,
+      "h2d": {
+        "per_rep_rank_medians_wall_gbps": [
+          39.8,
+          39.77,
+          39.28
+        ],
+        "per_rep_rank_medians_event_gbps": [
+          39.8,
+          39.78,
+          39.29
+        ],
+        "wall_gbps_median": 39.77,
+        "event_gbps_median": 39.78
+      },
+      "d2h": {
+        "per_rep_rank_medians_wall_gbps": [
+          37.28,
+          37.27,
+          37.13
+        ],
+        "per_rep_rank_medians_event_gbps": [
+          37.29,
+          37.27,
+          37.14
+        ],
+        "wall_gbps_median": 37.27,
+        "event_gbps_median": 37.27
+      },
+      "init_ok": true,
+      "h2d_verify_ok": true,
+      "d2h_verify_ok": true,
+      "thp_fractions": [
+        1.0078
+      ]
+    }
+  },
+  "ratios_wall_median": {
+    "h2d_native_pin_over_pageable": 1.502,
+    "d2h_native_pin_over_pageable": 1.057
+  }
+}
